@@ -6,7 +6,7 @@ the top 5 stories with a 2–3 sentence summary and links to the sources.
 ## Setup
 
 ```bash
-git clone https://github.com/<you>/daily-tea.git && cd daily-tea
+git clone https://github.com/graceqa/daily-tea.git && cd daily-tea
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ant auth login        # or: export ANTHROPIC_API_KEY=...
@@ -40,3 +40,16 @@ Run `crontab -e` and add:
   higher) and writes summaries using **only** the headlines and descriptions it was given. It never
   supplies links. Every link on the page comes straight from a feed.
 - To add or remove an outlet, edit `ALLOWED_DOMAINS` and the `feeds` lists in `sources.py`.
+
+## Public hosting (GitHub Pages)
+
+`.github/workflows/publish.yml` rebuilds the page every morning on GitHub's servers and publishes
+it at `https://graceqa.github.io/daily-tea/`. One-time setup on github.com:
+
+1. **Settings → Secrets and variables → Actions → New repository secret**: name it
+   `ANTHROPIC_API_KEY` and paste an API key from the Claude Console. Without it the page still
+   publishes, using each outlet's own descriptions.
+2. **Settings → Pages → Build and deployment → Source**: choose **GitHub Actions**.
+3. **Actions tab → "Build and publish daily brief" → Run workflow** to publish right away.
+
+It also rebuilds on every push to `main`. GitHub may start scheduled runs a few minutes late.

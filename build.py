@@ -26,7 +26,7 @@ from sources import ALLOWED_DOMAINS, CATEGORIES
 
 MODEL = "claude-opus-5-5"
 TOP_N = 5
-MAX_AGE = timedelta(hours=36)
+DEFAULT_MAX_AGE_HOURS = 36
 MAX_CANDIDATES = 60
 OUT_DIR = Path(__file__).parent / "output"
 
@@ -49,8 +49,9 @@ def clean_text(raw: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(text)).strip()
 
 
-def fetch_category(feeds: list[str]) -> list[dict]:
+def fetch_category(feeds: list[str], max_age_hours: int = DEFAULT_MAX_AGE_HOURS) -> list[dict]:
     now = datetime.now(timezone.utc)
+    max_age = timedelta(hours=max_age_hours)
     items, seen = [], set()
     for url in feeds:
         parsed = feedparser.parse(url)
@@ -80,7 +81,7 @@ def fetch_category(feeds: list[str]) -> list[dict]:
             ts = e.get("published_parsed") or e.get("updated_parsed")
             if ts:
                 published = datetime(*ts[:6], tzinfo=timezone.utc)
-                if now - published > MAX_AGE:
+                if now - published > max_age:
                     continue
 
             seen.add(key)
@@ -118,14 +119,18 @@ SCHEMA = {
     "additionalProperties": False,
 }
 
-SYSTEM = """You are the editor of a daily news briefing. You receive a numbered list of \
-articles published in the last day by reputable, fact-checked outlets. Choose the \
+NEWS_GUIDANCE = (
+    "Rank by significance and public impact. A story covered by several outlets is a "
+    "strong signal of importance. Skip opinion columns, quizzes, recipes, shopping guides, "
+    "newsletters, and promotional content."
+)
+
+SYSTEM = """You are the editor of a daily briefing. You receive a numbered list of \
+recent articles published by reputable, fact-checked outlets. Choose the \
 {n} most important distinct stories and summarize each one.
 
 Rules:
-- Rank by significance and public impact. A story covered by several outlets is a \
-strong signal of importance. Skip opinion columns, quizzes, recipes, shopping guides, \
-newsletters, and promotional content.
+- {guidance}
 - Each story must be a different event; group articles about the same event together.
 - Write a neutral, factual 2-3 sentence summary using ONLY information in the \
 provided headlines and descriptions. Do not add facts, numbers, quotes, or context \
@@ -136,7 +141,7 @@ filling gaps.
 relevant first. Use only ids from the list."""
 
 
-def summarize(client: anthropic.Anthropic, focus: str, items: list[dict]) -> list[dict]:
+def summarize(client: anthropic.Anthropic, cat: dict, items: list[dict]) -> list[dict]:
     listing = "\n\n".join(
         f"[{i}] {it['outlet']} | {it['published'] or 'date unknown'}\n"
         f"Headline: {it['title']}\n"
@@ -152,10 +157,10 @@ def summarize(client: anthropic.Anthropic, focus: str, items: list[dict]) -> lis
             "effort": "medium",
             "format": {"type": "json_schema", "schema": SCHEMA},
         },
-        system=SYSTEM.format(n=TOP_N),
+        system=SYSTEM.format(n=TOP_N, guidance=cat.get("guidance", NEWS_GUIDANCE)),
         messages=[{
             "role": "user",
-            "content": f"Category focus: {focus}.\n\nArticles:\n\n{listing}",
+            "content": f"Category focus: {cat['focus']}.\n\nArticles:\n\n{listing}",
         }],
     )
     if resp.stop_reason == "refusal":
@@ -222,30 +227,55 @@ def render(digest: dict, generated: datetime) -> str:
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Daily Brief — {generated:%B %-d, %Y}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,600;9..144,800&display=swap" rel="stylesheet">
 <style>
-  :root {{ --fg:#1b1b1f; --muted:#6b6b76; --bg:#fafaf8; --card:#fff; --line:#e6e4df; --accent:#b3261e; }}
+  :root {{
+    --fg:#2a1020; --muted:#7a5a6c; --bg:#fff4f8; --card:#ffffff; --line:#f6d3e3;
+    --pink:#d81b72; --pink-soft:#ffe1ee; --pink-hi:#ff5fa8; --tab:linear-gradient(90deg, #c2185b, #d81b72); --shadow:0 6px 24px rgba(216,27,114,.10);
+  }}
   @media (prefers-color-scheme: dark) {{
-    :root {{ --fg:#ececef; --muted:#9a9aa5; --bg:#141417; --card:#1d1d22; --line:#2e2e35; --accent:#ff8a80; }}
+    :root {{
+      --fg:#fbe9f2; --muted:#c59bb2; --bg:#16090f; --card:#22111a; --line:#3d1f2f;
+      --pink:#ff7ab8; --pink-soft:#3a1528; --pink-hi:#ff9ccb; --tab:linear-gradient(90deg, #ff7ab8, #ff9ccb); --shadow:0 6px 24px rgba(0,0,0,.35);
+    }}
   }}
   * {{ box-sizing:border-box; }}
-  body {{ margin:0; font:16px/1.55 -apple-system, "Segoe UI", system-ui, sans-serif; color:var(--fg); background:var(--bg); }}
-  main {{ max-width:760px; margin:0 auto; padding:32px 20px 64px; }}
-  header h1 {{ font-family:Georgia, serif; font-size:2rem; margin:0; }}
-  header p {{ color:var(--muted); margin:4px 0 24px; }}
-  [role=tablist] {{ display:flex; gap:4px; border-bottom:1px solid var(--line); margin-bottom:20px; overflow-x:auto; }}
-  [role=tab] {{ font:inherit; font-weight:600; background:none; border:0; border-bottom:3px solid transparent;
-               padding:10px 14px; color:var(--muted); cursor:pointer; white-space:nowrap; }}
-  [role=tab][aria-selected=true] {{ color:var(--fg); border-color:var(--accent); }}
-  article {{ display:flex; gap:16px; background:var(--card); border:1px solid var(--line); border-radius:10px;
-             padding:18px 20px; margin-bottom:12px; }}
-  .rank {{ font:700 1.4rem Georgia, serif; color:var(--accent); min-width:1.2em; }}
-  h2 {{ font-size:1.1rem; margin:0 0 6px; line-height:1.35; }}
-  h2 a {{ color:inherit; text-decoration:none; }} h2 a:hover {{ text-decoration:underline; }}
-  article p {{ margin:0 0 8px; }}
+  body {{ margin:0; font:16px/1.6 "Plus Jakarta Sans", -apple-system, system-ui, sans-serif; color:var(--fg);
+         background:radial-gradient(1200px 500px at 50% -200px, var(--pink-soft), transparent 70%), var(--bg);
+         min-height:100vh; -webkit-font-smoothing:antialiased; }}
+  main {{ max-width:780px; margin:0 auto; padding:48px 20px 72px; }}
+  header {{ text-align:center; margin-bottom:28px; }}
+  header h1 {{ font-family:Fraunces, Georgia, serif; font-weight:800; font-size:clamp(2.4rem, 7vw, 3.4rem);
+              letter-spacing:-.02em; line-height:1; margin:0;
+              background:linear-gradient(90deg, var(--pink), var(--pink-hi)); -webkit-background-clip:text;
+              background-clip:text; color:transparent; }}
+  header p {{ color:var(--muted); font-weight:500; margin:10px 0 0; font-size:.95rem; }}
+  [role=tablist] {{ display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-bottom:28px; }}
+  [role=tab] {{ font:inherit; font-weight:600; font-size:.95rem; color:var(--muted); background:var(--card);
+               border:1px solid var(--line); border-radius:999px; padding:9px 18px; cursor:pointer;
+               transition:all .15s ease; }}
+  [role=tab]:hover {{ color:var(--pink); border-color:var(--pink); }}
+  [role=tab][aria-selected=true] {{ color:#fff; background:var(--tab);
+                                    border-color:transparent; box-shadow:var(--shadow); }}
+  @media (prefers-color-scheme: dark) {{ [role=tab][aria-selected=true] {{ color:#2a0716; }} }}
+  [role=tab]:focus-visible {{ outline:2px solid var(--pink); outline-offset:2px; }}
+  article {{ display:flex; gap:18px; background:var(--card); border:1px solid var(--line); border-radius:18px;
+             padding:22px 24px; margin-bottom:14px; box-shadow:var(--shadow);
+             transition:transform .15s ease, box-shadow .15s ease; }}
+  article:hover {{ transform:translateY(-2px); box-shadow:0 10px 32px rgba(216,27,114,.16); }}
+  .rank {{ flex:none; display:grid; place-items:center; width:38px; height:38px; border-radius:50%;
+           background:var(--pink-soft); color:var(--pink); font:800 1.05rem Fraunces, Georgia, serif; }}
+  h2 {{ font-family:Fraunces, Georgia, serif; font-weight:600; font-size:1.25rem; line-height:1.3;
+        letter-spacing:-.01em; margin:2px 0 8px; }}
+  h2 a {{ color:inherit; text-decoration:none; }} h2 a:hover {{ color:var(--pink); }}
+  article p {{ margin:0 0 10px; }}
   .src {{ font-size:.85rem; color:var(--muted); margin:0; }}
-  .src a {{ color:var(--accent); }}
-  .empty, footer {{ color:var(--muted); font-size:.85rem; }}
-  footer {{ margin-top:32px; border-top:1px solid var(--line); padding-top:12px; }}
+  .src a {{ color:var(--pink); font-weight:600; text-decoration:none; }} .src a:hover {{ text-decoration:underline; }}
+  .empty {{ text-align:center; color:var(--muted); }}
+  footer {{ margin-top:40px; text-align:center; color:var(--muted); font-size:.8rem; }}
+  @media (max-width:520px) {{ article {{ padding:18px; gap:14px; }} .rank {{ width:32px; height:32px; }} }}
 </style></head>
 <body><main>
 <header><h1>Daily Brief</h1><p>{generated:%A, %B %-d, %Y} · updated {generated:%-I:%M %p}</p></header>
@@ -284,12 +314,12 @@ def main() -> None:
     digest = {}
     for key, cat in CATEGORIES.items():
         print(f"{cat['label']}: fetching…")
-        items = fetch_category(cat["feeds"])
+        items = fetch_category(cat["feeds"], cat.get("max_age_hours", DEFAULT_MAX_AGE_HOURS))
         print(f"  {len(items)} candidate articles")
         stories = []
         if items and client:
             try:
-                stories = summarize(client, cat["focus"], items)
+                stories = summarize(client, cat, items)
             except (anthropic.APIError, RuntimeError, ValueError, TypeError) as e:
                 print(f"  ! Claude summary failed ({e}); using feed descriptions", file=sys.stderr)
         digest[key] = {"label": cat["label"], "stories": stories or fallback(items)}

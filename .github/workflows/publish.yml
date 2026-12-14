@@ -2,7 +2,9 @@ name: Build and publish daily brief
 
 on:
   schedule:
-    - cron: "17 12 * * *"   # 12:17 UTC = 7:17 AM New York in winter, 8:17 AM in summer
+    # Times are UTC. New York: 7:17 AM and 5:17 PM in winter, 8:17 AM and 6:17 PM in summer.
+    - cron: "17 12 * * *"   # morning edition
+    - cron: "17 22 * * *"   # evening edition
   workflow_dispatch:         # adds a "Run workflow" button on the Actions tab
   push:
     branches: [main]

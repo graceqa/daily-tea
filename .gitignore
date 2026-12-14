@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated digests
+output/
+
+# Secrets / local config
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

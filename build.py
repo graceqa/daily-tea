@@ -16,18 +16,21 @@ import socket
 import sys
 import webbrowser
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import urlparse
 
 import anthropic
 import feedparser
 
+from pages import read_page
 from sources import ALLOWED_DOMAINS, CATEGORIES
 
 MODEL = "claude-opus-5-5"
 TOP_N = 5
 DEFAULT_MAX_AGE_HOURS = 36
-MAX_CANDIDATES = 60
+MAX_CANDIDATES = 80
+PER_SOURCE = 15
 OUT_DIR = Path(__file__).parent / "output"
 
 socket.setdefaulttimeout(20)
@@ -49,50 +52,59 @@ def clean_text(raw: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(text)).strip()
 
 
-def fetch_category(feeds: list[str], max_age_hours: int = DEFAULT_MAX_AGE_HOURS) -> list[dict]:
+def read_feed(url: str) -> list[dict]:
+    parsed = feedparser.parse(url)
+    if parsed.bozo and not parsed.entries:
+        print(f"  ! could not read {url}: {parsed.get('bozo_exception')}", file=sys.stderr)
+        return []
+    out = []
+    for e in parsed.entries:
+        link = e.get("link", "")
+        # Google News items carry the original outlet in <source url="...">.
+        source_href = (e.get("source") or {}).get("href") or link
+        title = clean_text(e.get("title", ""))
+        if "news.google.com" in link:
+            title = re.sub(r"\s+-\s+[^-]+$", "", title)  # drop " - AP News" suffix
+            summary = ""  # Google's description is just a link list
+        else:
+            summary = clean_text(e.get("summary", ""))[:600]
+        ts = e.get("published_parsed") or e.get("updated_parsed")
+        out.append({
+            "title": title, "summary": summary, "link": link, "outlet_url": source_href,
+            "published": datetime(*ts[:6], tzinfo=timezone.utc) if ts else None,
+        })
+    return out
+
+
+def fetch_category(sources: list, max_age_hours: int = DEFAULT_MAX_AGE_HOURS) -> list[dict]:
+    """Sources are RSS feed URLs (str) or listing pages (dict, see pages.py)."""
     now = datetime.now(timezone.utc)
     max_age = timedelta(hours=max_age_hours)
-    items, seen = [], set()
-    for url in feeds:
-        parsed = feedparser.parse(url)
-        if parsed.bozo and not parsed.entries:
-            print(f"  ! could not read {url}: {parsed.get('bozo_exception')}", file=sys.stderr)
-            continue
-        for e in parsed.entries:
-            link = e.get("link", "")
-            # Google News items carry the original outlet in <source url="...">.
-            source_href = (e.get("source") or {}).get("href") or link
-            outlet = outlet_for(source_href)
-            if not outlet or not link:
+    seen: set[str] = set()
+    per_source: list[list[dict]] = []
+    for src in sources:
+        raw = read_page(src) if isinstance(src, dict) else read_feed(src)
+        kept = []
+        for it in raw:
+            outlet = outlet_for(it.get("outlet_url") or it["link"])
+            key = re.sub(r"\W+", "", it["title"].lower())
+            if not outlet or not it["link"] or not key or key in seen:
                 continue
-
-            title = clean_text(e.get("title", ""))
-            if "news.google.com" in link:
-                title = re.sub(r"\s+-\s+[^-]+$", "", title)  # drop " - AP News" suffix
-                summary = ""  # Google's description is just a link list
-            else:
-                summary = clean_text(e.get("summary", ""))[:600]
-
-            key = re.sub(r"\W+", "", title.lower())
-            if not title or key in seen:
+            if it["published"] and now - it["published"] > max_age:
                 continue
-
-            published = None
-            ts = e.get("published_parsed") or e.get("updated_parsed")
-            if ts:
-                published = datetime(*ts[:6], tzinfo=timezone.utc)
-                if now - published > max_age:
-                    continue
-
             seen.add(key)
-            items.append({
-                "title": title,
-                "summary": summary,
-                "link": link,
-                "outlet": outlet,
-                "published": published.isoformat() if published else None,
+            kept.append({
+                "title": it["title"], "summary": it["summary"], "link": it["link"], "outlet": outlet,
+                "published": it["published"].isoformat() if it["published"] else None,
             })
-    items.sort(key=lambda i: i["published"] or "", reverse=True)
+            if len(kept) >= PER_SOURCE:
+                break
+        name = src.get("page") if isinstance(src, dict) else src
+        print(f"  {len(kept):>3} from {name[:90]}")
+        per_source.append(kept)
+    # Interleave sources (each keeps its own order: newest first for feeds,
+    # the editors' order for listing pages) so no single outlet crowds out the rest.
+    items = [it for group in zip_longest(*per_source) for it in group if it]
     return items[:MAX_CANDIDATES]
 
 
@@ -160,7 +172,7 @@ def summarize(client: anthropic.Anthropic, cat: dict, items: list[dict]) -> list
         system=SYSTEM.format(n=TOP_N, guidance=cat.get("guidance", NEWS_GUIDANCE)),
         messages=[{
             "role": "user",
-            "content": f"Category focus: {cat['focus']}.\n\nArticles:\n\n{listing}",
+            "content": f"Today is {datetime.now():%A, %B %-d, %Y}.\nCategory focus: {cat['focus']}.\n\nArticles:\n\n{listing}",
         }],
     )
     if resp.stop_reason == "refusal":
@@ -200,7 +212,8 @@ def render(digest: dict, generated: datetime) -> str:
     for i, (key, cat) in enumerate(digest.items()):
         tabs.append(
             f'<button role="tab" data-tab="{key}" aria-selected="{str(i == 0).lower()}">'
-            f'{html.escape(cat["label"])}</button>'
+            f'<span class="full">{html.escape(cat["label"])}</span>'
+            f'<span class="short">{html.escape(cat.get("short", cat["label"]))}</span></button>'
         )
         if cat["stories"]:
             cards = []
@@ -220,12 +233,14 @@ def render(digest: dict, generated: datetime) -> str:
             body = "\n".join(cards)
         else:
             body = '<p class="empty">No stories could be fetched for this category today.</p>'
-        panels.append(f'<section role="tabpanel" id="{key}"{"" if i == 0 else " hidden"}>{body}</section>')
+        panels.append(f'<section role="tabpanel" id="panel-{key}" data-key="{key}"{"" if i == 0 else " hidden"}>{body}</section>')
 
     outlets = ", ".join(sorted(set(ALLOWED_DOMAINS.values())))
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#fff4f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#16090f" media="(prefers-color-scheme: dark)">
 <title>Daily Brief — {generated:%B %-d, %Y}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -242,6 +257,7 @@ def render(digest: dict, generated: datetime) -> str:
     }}
   }}
   * {{ box-sizing:border-box; }}
+  html, body {{ overflow-x:clip; }}
   body {{ margin:0; font:16px/1.6 "Plus Jakarta Sans", -apple-system, system-ui, sans-serif; color:var(--fg);
          background:radial-gradient(1200px 500px at 50% -200px, var(--pink-soft), transparent 70%), var(--bg);
          min-height:100vh; -webkit-font-smoothing:antialiased; }}
@@ -252,11 +268,18 @@ def render(digest: dict, generated: datetime) -> str:
               background:linear-gradient(90deg, var(--pink), var(--pink-hi)); -webkit-background-clip:text;
               background-clip:text; color:transparent; }}
   header p {{ color:var(--muted); font-weight:500; margin:10px 0 0; font-size:.95rem; }}
-  [role=tablist] {{ display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-bottom:28px; }}
-  [role=tab] {{ font:inherit; font-weight:600; font-size:.95rem; color:var(--muted); background:var(--card);
-               border:1px solid var(--line); border-radius:999px; padding:9px 18px; cursor:pointer;
-               transition:all .15s ease; }}
-  [role=tab]:hover {{ color:var(--pink); border-color:var(--pink); }}
+  [role=tablist] {{ position:sticky; top:0; z-index:10; display:flex; flex-wrap:nowrap; gap:6px;
+                    justify-content:center; overflow-x:auto; scrollbar-width:none; -webkit-overflow-scrolling:touch;
+                    margin:0 -20px 24px; padding:10px 20px; padding-top:max(10px, env(safe-area-inset-top));
+                    background:color-mix(in srgb, var(--bg) 82%, transparent);
+                    -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px); }}
+  [role=tablist]::-webkit-scrollbar {{ display:none; }}
+  [role=tab] {{ flex:0 0 auto; font:inherit; font-weight:600; font-size:.95rem; color:var(--muted);
+               background:var(--card); border:1px solid var(--line); border-radius:999px; padding:9px 18px;
+               min-height:40px; cursor:pointer; white-space:nowrap; transition:all .15s ease;
+               -webkit-tap-highlight-color:transparent; }}
+  [role=tab] .short {{ display:none; }}
+  @media (hover:hover) {{ [role=tab]:hover {{ color:var(--pink); border-color:var(--pink); }} }}
   [role=tab][aria-selected=true] {{ color:#fff; background:var(--tab);
                                     border-color:transparent; box-shadow:var(--shadow); }}
   @media (prefers-color-scheme: dark) {{ [role=tab][aria-selected=true] {{ color:#2a0716; }} }}
@@ -264,18 +287,32 @@ def render(digest: dict, generated: datetime) -> str:
   article {{ display:flex; gap:18px; background:var(--card); border:1px solid var(--line); border-radius:18px;
              padding:22px 24px; margin-bottom:14px; box-shadow:var(--shadow);
              transition:transform .15s ease, box-shadow .15s ease; }}
-  article:hover {{ transform:translateY(-2px); box-shadow:0 10px 32px rgba(216,27,114,.16); }}
+  @media (hover:hover) {{ article:hover {{ transform:translateY(-2px); box-shadow:0 10px 32px rgba(216,27,114,.16); }} }}
   .rank {{ flex:none; display:grid; place-items:center; width:38px; height:38px; border-radius:50%;
            background:var(--pink-soft); color:var(--pink); font:800 1.05rem Fraunces, Georgia, serif; }}
   h2 {{ font-family:Fraunces, Georgia, serif; font-weight:600; font-size:1.25rem; line-height:1.3;
         letter-spacing:-.01em; margin:2px 0 8px; }}
   h2 a {{ color:inherit; text-decoration:none; }} h2 a:hover {{ color:var(--pink); }}
-  article p {{ margin:0 0 10px; }}
+  article > div {{ min-width:0; }}
+  article p {{ margin:0 0 10px; overflow-wrap:anywhere; }}
   .src {{ font-size:.85rem; color:var(--muted); margin:0; }}
   .src a {{ color:var(--pink); font-weight:600; text-decoration:none; }} .src a:hover {{ text-decoration:underline; }}
   .empty {{ text-align:center; color:var(--muted); }}
   footer {{ margin-top:40px; text-align:center; color:var(--muted); font-size:.8rem; }}
-  @media (max-width:520px) {{ article {{ padding:18px; gap:14px; }} .rank {{ width:32px; height:32px; }} }}
+  @media (max-width:600px) {{
+    main {{ padding:28px 16px 56px; padding-bottom:max(56px, env(safe-area-inset-bottom)); }}
+    header {{ margin-bottom:14px; }}
+    header p {{ font-size:.85rem; margin-top:6px; }}
+    [role=tablist] {{ margin:0 -16px 18px; padding-left:16px; padding-right:16px; gap:6px; justify-content:space-between; }}
+    [role=tab] {{ flex:1 0 auto; font-size:.875rem; padding:8px 12px; }}
+    [role=tab] .full {{ display:none; }} [role=tab] .short {{ display:inline; }}
+    article {{ padding:16px; gap:12px; border-radius:16px; margin-bottom:12px; }}
+    .rank {{ width:30px; height:30px; font-size:.95rem; }}
+    h2 {{ font-size:1.1rem; margin-bottom:6px; }}
+    article p {{ font-size:.95rem; line-height:1.55; }}
+    .src a {{ display:inline-block; padding:4px 0; }}  /* bigger tap target */
+  }}
+  @media (max-width:360px) {{ [role=tab] {{ padding:8px 10px; font-size:.84rem; }} [role=tablist] {{ gap:4px; }} }}
 </style></head>
 <body><main>
 <header><h1>Daily Brief</h1><p>{generated:%A, %B %-d, %Y} · updated {generated:%-I:%M %p}</p></header>
@@ -285,13 +322,33 @@ def render(digest: dict, generated: datetime) -> str:
 Always check the linked source for full details.</footer>
 </main>
 <script>
-  const tabs = document.querySelectorAll('[role=tab]');
-  function show(key) {{
+  const tabs = [...document.querySelectorAll('[role=tab]')];
+  let current = tabs[0].dataset.tab;
+  function show(key, scroll) {{
+    current = key;
     tabs.forEach(t => t.setAttribute('aria-selected', t.dataset.tab === key));
-    document.querySelectorAll('[role=tabpanel]').forEach(p => p.hidden = p.id !== key);
+    document.querySelectorAll('[role=tabpanel]').forEach(p => p.hidden = p.dataset.key !== key);
+    const active = tabs.find(t => t.dataset.tab === key);
+    // Scroll only the tab strip sideways (scrollIntoView would also scroll the page).
+    const bar = active.parentElement;
+    bar.scrollLeft = active.offsetLeft - (bar.clientWidth - active.offsetWidth) / 2;
+    history.replaceState(null, '', '#' + key);
+    if (scroll && window.scrollY > 0) window.scrollTo({{ top: 0, behavior: 'smooth' }});
   }}
-  tabs.forEach(t => t.onclick = () => {{ show(t.dataset.tab); history.replaceState(null, '', '#' + t.dataset.tab); }});
-  if (location.hash && document.getElementById(location.hash.slice(1))) show(location.hash.slice(1));
+  tabs.forEach(t => t.onclick = () => show(t.dataset.tab, true));
+  const start = location.hash.slice(1);
+  if (tabs.some(t => t.dataset.tab === start)) show(start);
+  // Swipe left/right on the stories to change tabs.
+  let x0 = null, y0 = null;
+  document.addEventListener('touchstart', e => {{ x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }}, {{ passive: true }});
+  document.addEventListener('touchend', e => {{
+    if (x0 === null || e.target.closest('[role=tablist]')) return;
+    const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0;
+    x0 = null;
+    if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    const i = tabs.findIndex(t => t.dataset.tab === current) + (dx < 0 ? 1 : -1);
+    if (tabs[i]) show(tabs[i].dataset.tab, true);
+  }}, {{ passive: true }});
 </script>
 </body></html>"""
 
@@ -322,7 +379,7 @@ def main() -> None:
                 stories = summarize(client, cat, items)
             except (anthropic.APIError, RuntimeError, ValueError, TypeError) as e:
                 print(f"  ! Claude summary failed ({e}); using feed descriptions", file=sys.stderr)
-        digest[key] = {"label": cat["label"], "stories": stories or fallback(items)}
+        digest[key] = {"label": cat["label"], "short": cat.get("short", cat["label"]), "stories": stories or fallback(items)}
 
     generated = datetime.now()
     OUT_DIR.mkdir(exist_ok=True)

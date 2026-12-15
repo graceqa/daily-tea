@@ -40,11 +40,25 @@ ALLOWED_DOMAINS = {
     "thecity.nyc": "THE CITY",
     "newyorker.com": "The New Yorker",
     "timeout.com": "Time Out New York",
+    "donyc.com": "DoNYC",
 }
+
+
+def timeout_list(path: str) -> dict:
+    """A Time Out 'things to do' list: one item per numbered heading."""
+    return {"page": "https://www.timeout.com/newyork/" + path, "mode": "headings",
+            "heading": "h3", "same_site": "timeout.com"}
+
+
+def donyc(path: str) -> dict:
+    """A DoNYC listings page: one item per event card (/events/YYYY/M/D/slug)."""
+    return {"page": "https://donyc.com/" + path, "mode": "links",
+            "link_pattern": r"donyc\.com/events/\d{4}/\d{1,2}/\d{1,2}/[^/?#]+"}
 
 CATEGORIES = {
     "world": {
         "label": "World News",
+        "short": "World",
         "focus": "the most significant international and U.S. national news stories",
         "feeds": [
             google_news("site:apnews.com world"),
@@ -56,6 +70,7 @@ CATEGORIES = {
     },
     "tech": {
         "label": "Tech & AI",
+        "short": "Tech & AI",
         "focus": "technology news, with a strong emphasis on artificial intelligence "
                  "(AI models, companies, policy, research, and industry impact)",
         "feeds": [
@@ -69,6 +84,7 @@ CATEGORIES = {
     },
     "fashion": {
         "label": "Fashion",
+        "short": "Fashion",
         "focus": "fashion industry news: designers, brands, runway shows, retail, and trends",
         "feeds": [
             "https://rss.nytimes.com/services/xml/rss/nyt/FashionandStyle.xml",
@@ -80,6 +96,7 @@ CATEGORIES = {
     },
     "nyc": {
         "label": "NYC Happenings",
+        "short": "NYC",
         "max_age_hours": 96,  # openings and premieres are announced days ahead
         "focus": "the hottest new things to see and do in New York City right now",
         "guidance": (
@@ -87,17 +104,29 @@ CATEGORIES = {
             "people can actually attend in New York City: Broadway and Off-Broadway openings, "
             "new museum and gallery exhibitions, museum or venue openings, galas and benefits, "
             "concerts, dance and opera premieres, festivals, pop-ups, and notable restaurant or "
-            "venue openings. Rank by how new, notable, and talked-about they are. EXCLUDE "
+            "venue openings. Rank by how new, notable, and talked-about they are, and prefer "
+            "things happening today through the next week or that just opened or were just "
+            "announced. Items picked by Time Out or DoNYC editors are a strong signal. Skip "
+            "routine club gigs, long-running shows that opened months ago (unless there is "
+            "news about them), sports, and paid or sponsored listings. EXCLUDE "
             "crime, politics, government, transit, weather, real estate, and other local news, "
             "and exclude reviews of things that are not in New York City. When the input says "
             "where or when something happens, include the venue and dates in the summary."
         ),
         "feeds": [
+            # Editors' picks: what to do this week / weekend
+            timeout_list("things-to-do/things-to-do-in-new-york-this-week"),
+            timeout_list("things-to-do/things-to-do-in-nyc-this-weekend"),
+            donyc("best-concerts-events-new-york-city"),
+            donyc("new-concerts-events-new-york-city"),  # just announced
+            donyc("events/weekend"),
+            # Openings and premieres from Time Out's news desk and arts critics
+            {"page": "https://www.timeout.com/newyork/news", "mode": "links",
+             "link_pattern": r"timeout\.com/newyork/news/[a-z0-9-]+-\d{6}/?$"},
             "https://rss.nytimes.com/services/xml/rss/nyt/Theater.xml",
             "https://rss.nytimes.com/services/xml/rss/nyt/ArtandDesign.xml",
             "https://rss.nytimes.com/services/xml/rss/nyt/Dance.xml",
             "https://rss.nytimes.com/services/xml/rss/nyt/Music.xml",
-            google_news("site:timeout.com/newyork", days=4),
             google_news("site:newyorker.com goings on about town", days=4),
             google_news("site:gothamist.com (arts OR events OR opening OR museum OR theater)", days=4),
         ],

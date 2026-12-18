@@ -2,9 +2,14 @@ name: Build and publish daily brief
 
 on:
   schedule:
-    # Times are UTC. New York: 7:17 AM and 5:17 PM in winter, 8:17 AM and 6:17 PM in summer.
-    - cron: "17 12 * * *"   # morning edition
-    - cron: "17 22 * * *"   # evening edition
+    # GitHub schedules are in UTC, which ignores daylight saving time, so each
+    # edition is listed twice and the "gate" job below keeps only the one that
+    # matches New York's clock today. Runs start ~15 min early because GitHub
+    # often starts scheduled runs late; the page is usually live by 5:00 / 3:00.
+    - cron: "45 8 * * *"    # 4:45 AM EDT (summer)  - morning edition
+    - cron: "45 9 * * *"    # 4:45 AM EST (winter)  - morning edition
+    - cron: "45 18 * * *"   # 2:45 PM EDT (summer)  - afternoon edition
+    - cron: "45 19 * * *"   # 2:45 PM EST (winter)  - afternoon edition
   workflow_dispatch:         # adds a "Run workflow" button on the Actions tab
   push:
     branches: [main]
@@ -19,7 +24,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          if [ -z "$SCHEDULE" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi  # push or manual run
+          if [ "$(TZ=America/New_York date +%Z)" = "EDT" ]; then ok="45 8 * * *|45 18 * * *"; else ok="45 9 * * *|45 19 * * *"; fi
+          case "|$ok|" in *"|$SCHEDULE|"*) echo "run=true" ;; *) echo "run=false" ;; esac >> "$GITHUB_OUTPUT"
+          echo "schedule '$SCHEDULE', New York is on $(TZ=America/New_York date +%Z) -> $(tail -1 "$GITHUB_OUTPUT")"
+
   build:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -43,7 +43,7 @@ Run `crontab -e` and add:
 
 ## Public hosting (GitHub Pages)
 
-`.github/workflows/publish.yml` rebuilds the page twice a day (about 7 AM and 5 PM New York time)
+`.github/workflows/publish.yml` rebuilds the page twice a day (5 AM and 3 PM Eastern, adjusted for daylight saving time)
 on GitHub's servers and publishes
 it at `https://graceqa.github.io/daily-tea/`. One-time setup on github.com:
 
